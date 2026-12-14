@@ -1,0 +1,296 @@
+[env]
+_.python.venv = { path = ".venv", create = true }
+DJANGO_SETTINGS_MODULE = "ralph.settings.local"
+DB_ENGINE = "psql"
+TEST_DB_ENGINE = "psql"
+DATABASE_PORT = 54320
+DATABASE_PASSWORD = "ralph_ng"
+DATABASE_USER = "ralph_ng"
+DATABASE_NAME = "ralph_ng"
+DATABASE_HOST = "127.0.0.1"
+MISE_PROJECT_ROOT = "."
+MISE_PROJECT_NAME = "ralph"
+DOCKER_BIN = "docker"
+DOCKER_REPO_NAME = "allegro"
+
+[vars]
+skip_containers = false
+
+[settings]
+experimental = true
+
+[settings.python]
+uv_venv_auto = true
+
+[tools]
+podman = "latest"
+node = "26.12.1"
+uv = "latest"
+python = "3.10"
+ruff = "latest"
+
+[tasks.install]
+run = ["uv sync"]
+description = "Install requirements and entrypoints"
+alias = ["deps", "i"]
+
+[tasks.up]
+run = """
+  {% if not vars.skip_containers %}
+    podman compose -f docker/docker-compose-dev.yml -p ralph up --no-recreate -d
+  {% else %}
+    echo "Skipping containers because of skip_containers var"
+  {% endif %}
+"""
+description = "Start required containers"
+
+[tasks.db]
+depends = ['up']
+hide = true
+run = """
+  for i in {1..30}; do
+    if [ "$DB_ENGINE" = "psql" ]; then
+      echo "Checking PostgreSQL connection..."
+      PGPASSWORD=$DATABASE_PASSWORD PGDATABASE=$DATABASE_NAME PGHOST=$DATABASE_HOST PGPORT=$DATABASE_PORT PGUSER=$DATABASE_USER psql -c "SELECT 1" >/dev/null 2>&1 && exit 0
+    else
+      echo "Checking MySQL connection..."
+      mysqladmin ping -h $DATABASE_HOST -P $DATABASE_PORT -u $DATABASE_USER --password=$DATABASE_PASSWORD >/dev/null 2>&1 && exit 0
+    fi
+    sleep 1
+  done
+  echo "Database not responding" && exit 1
+"""
+
+[tasks.down]
+run = "podman compose -f docker/docker-compose-dev.yml -p ralph down"
+description = "Stop and remove containers"
+
+[tasks.rebuild]
+run = "podman compose -f docker/docker-compose-dev.yml -p ralph build"
+description = "Rebuild images"
+
+[tasks.frontend]
+run = [
+  "npm install",
+  "node node_modules/.bin/gulp",
+  "yes yes | uv run ralph collectstatic",
+]
+description = "Install JS deps and build static vendor assets"
+alias = ["static", "js"]
+
+[tasks.init]
+depends = ["db", "frontend"]
+depends_post = ["init_transitions"]
+run = [
+  "cp -n src/ralph/settings/local.template src/ralph/settings/local.py || true",
+  "uv run setup.py develop",
+  "uv run ralph migrate",
+  "uv run ralph sitetree_resync_apps",
+]
+description = "Bootstrap new local ralph installation"
+confirm = "This will do a lot of stuff and may break your installation.\nRead output when command finishes.\nOk?"
+
+[tasks.manage]
+depends = ["db"]
+run = "uv run ralph"
+description = "Run a Django command e.g. shell, dbshell, makemigrations"
+
+[tasks.server]
+depends = ["db"]
+run = "uv run ralph runserver"
+alias = ["s", "default"]
+description = "Run local server"
+
+[tasks.worker]
+depends = ["db"]
+env = { OBJC_DISABLE_INITIALIZE_FORK_SAFETY = "YES" }  # necessary for Mac OS
+run = "uv run ralph rqworker --worker-class=ralph.lib.external_services.worker.RalphSimpleWorker ralph_async_transitions ralph_switchports"
+description = "Run the RQ worker"
+
+[tasks.requirements]
+run = [
+  "uv pip compile pyproject.toml --group dev --group docs --group test --group prod -o requirements/dev.txt",
+  "uv pip compile pyproject.toml --group docs -o requirements/docs.txt",
+  "uv pip compile pyproject.toml --group dev --group test -o requirements/test.txt",
+  "uv pip compile pyproject.toml --group prod -o requirements/prod.txt",
+]
+description = "Compile requirements"
+
+[tasks.build-docker-image]
+run = """
+set -e
+RALPH_VERSION="${RALPH_VERSION:-$(git describe --abbrev=0)}"
+$DOCKER_BIN build \
+  --no-cache \
+  -f docker/Dockerfile-prod \
+  --build-arg RALPH_VERSION="$RALPH_VERSION" \
+  -t "$DOCKER_REPO_NAME/ralph:latest" \
+  -t "$DOCKER_REPO_NAME/ralph:$RALPH_VERSION" .
+$DOCKER_BIN build \
+  -f docker/Dockerfile-inkpy \
+  -t "$DOCKER_REPO_NAME/inkpy:$RALPH_VERSION" .
+$DOCKER_BIN build \
+  --no-cache \
+  -f docker/Dockerfile-static \
+  --build-arg RALPH_VERSION="$RALPH_VERSION" \
+  -t "$DOCKER_REPO_NAME/ralph-static-nginx:latest" \
+  -t "$DOCKER_REPO_NAME/ralph-static-nginx:$RALPH_VERSION" .
+"""
+description = "Build production docker images (ralph, inkpy, static-nginx)"
+
+[tasks.build-snapshot-docker-image]
+run = """
+set -e
+RALPH_VERSION="$(./get_version.sh show)"
+$DOCKER_BIN build \
+  -f docker/Dockerfile-prod \
+  --build-arg RALPH_VERSION="$RALPH_VERSION" \
+  -t "$DOCKER_REPO_NAME/ralph:latest" \
+  -t "$DOCKER_REPO_NAME/ralph:$RALPH_VERSION" .
+$DOCKER_BIN build \
+  -f docker/Dockerfile-inkpy \
+  -t "$DOCKER_REPO_NAME/inkpy:$RALPH_VERSION" .
+$DOCKER_BIN build \
+  -f docker/Dockerfile-static \
+  --build-arg RALPH_VERSION="$RALPH_VERSION" \
+  -t "$DOCKER_REPO_NAME/ralph-static-nginx:$RALPH_VERSION" .
+"""
+description = "Build snapshot docker images"
+
+[tasks.publish-docker-image]
+depends = ["build-docker-image"]
+run = """
+set -e
+RALPH_VERSION="${RALPH_VERSION:-$(git describe --abbrev=0)}"
+$DOCKER_BIN push "$DOCKER_REPO_NAME/ralph:$RALPH_VERSION"
+$DOCKER_BIN push "$DOCKER_REPO_NAME/ralph:latest"
+$DOCKER_BIN push "$DOCKER_REPO_NAME/ralph-static-nginx:$RALPH_VERSION"
+$DOCKER_BIN push "$DOCKER_REPO_NAME/ralph-static-nginx:latest"
+$DOCKER_BIN push "$DOCKER_REPO_NAME/inkpy:$RALPH_VERSION"
+"""
+description = "Build and push production docker images"
+
+[tasks.publish-docker-snapshot-image]
+depends = ["build-snapshot-docker-image"]
+run = """
+set -e
+RALPH_VERSION="$(./get_version.sh show)"
+$DOCKER_BIN push "$DOCKER_REPO_NAME/ralph:$RALPH_VERSION"
+$DOCKER_BIN push "$DOCKER_REPO_NAME/inkpy:$RALPH_VERSION"
+$DOCKER_BIN push "$DOCKER_REPO_NAME/ralph-static-nginx:$RALPH_VERSION"
+"""
+description = "Build and push snapshot docker images"
+
+[tasks.release-new-version]
+run = """
+set -e
+new_version="$(./get_version.sh generate)"
+git tag -m "$new_version" -a "$new_version"
+echo "Tagged $new_version. Push with: git push origin $new_version"
+"""
+description = "Tag a new release version"
+
+[tasks.translate-messages]
+run = "uv run ralph makemessages -a"
+description = "Extract translatable messages"
+
+[tasks.compile-messages]
+run = "uv run ralph compilemessages"
+description = "Compile translation messages"
+
+[tasks.docs]
+run = "uv run --group docs mkdocs build"
+description = "Build documentation"
+
+[tasks.checks]
+run = "ruff check"
+description = "Check code formatting and linting"
+
+[tasks.format]
+run = ["ruff format", "ruff check --fix"]
+description = "Format the code"
+
+[tasks.clean]
+run = ["find . -name '*.py[cod]' -delete", "rm -f .coverage"]
+hide = true
+
+[tasks.check-missing-migrations]
+depends = ["db"]
+run = "uv run ralph makemigrations --check --dry-run"
+hide = true
+
+[tasks.test]
+depends = ['db']
+run = "uv run --group test ralph test"
+description = "Test a specific app/file/case"
+
+[tasks.coverage]
+depends = ["db", "clean"]
+run = [
+    "uv run --group test contrib/dhcp_agent/test.py",
+  """uv run --group test coverage run $(command -v test_ralph) \
+    test ralph.admin ralph.access_cards ralph.accounts ralph.accessories ralph.assets ralph.attachments ralph.back_office ralph.configuration_management ralph.dashboards ralph.data_center ralph.dhcp ralph.deployment ralph.licences ralph.domains ralph.trade_marks ralph.sim_cards ralph.supports ralph.security ralph.lib.foundation ralph.lib.table ralph.networks ralph.data_importer ralph.dc_view ralph.reports ralph.virtual ralph.operations ralph.lib.external_services ralph.lib.transitions ralph.lib.permissions ralph.lib.custom_fields ralph.lib.hooks ralph.notifications ralph.ssl_certificates ralph.lib.mixins ralph.tests ralph.lib.custom_fields.tests ralph.lib.permissions.tests ralph.lib.polymorphic.tests ralph.lib.mixins.tests ralph.switchports.tests \
+    --keepdb --parallel auto """,
+  "uv run --group test coverage report",
+]
+description = "Run a whole test suite and report coverage"
+
+[tasks.ci]
+depends = ["checks", "coverage", "check-missing-migrations"]
+description = "Run all CI checks in one command"
+
+[tasks.db-backup-mysql]
+run = """
+mysqldump \
+  -h 127.0.0.1 \
+  -u root \
+  -p'ralph_ng' \
+  ralph_ng > backup.sql
+"""
+description = "Backup the mysql database"
+hide = true
+
+[tasks.db-backup-psql]
+run = """
+PGPASSWORD=$DATABASE_PASSWORD pg_dump \
+  -h $DATABASE_HOST \
+  -p $DATABASE_PORT \
+  -U $DATABASE_USER \
+  -n "public" \
+  -b \
+  -v \
+  -f backup.sql \
+  $DATABASE_NAME \
+"""
+description = "Backup the psql database"
+hide = true
+
+[tasks.db-backup]
+depends = [
+  "{% if env.DB_ENGINE == 'psql' %}db-backup-psql{% else %}db-backup-mysql{% endif %}",
+]
+description = "Backup the database"
+
+[tasks.db-restore-psql]
+run = """
+PGPASSWORD=$DATABASE_PASSWORD \
+    psql \
+    -h $DATABASE_HOST \
+    -p $DATABASE_PORT \
+    -U $DATABASE_USER \
+    -d $DATABASE_NAME \
+    < backup.sql \
+"""
+description = "Restore psql database"
+hide = true
+
+[tasks.db-restore-mysql]
+run = "echo not implemented yet && exit 1"
+description = "Restore mysql database"
+hide = true
+
+[tasks.db-restore]
+depends = [
+    "{% if env.DB_ENGINE == 'psql' %}db-restore-psql{% endif %}",
+]
+description = "Restore the database"
